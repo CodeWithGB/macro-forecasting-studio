@@ -1,6 +1,7 @@
 ﻿import pandas as pd
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import grangercausalitytests
+from statsmodels.tsa.seasonal import STL
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 from src.models import evaluate_forecast
 
@@ -34,6 +35,17 @@ def run_granger_matrix(
     return pd.DataFrame(rows)
 
 
+def compute_stl_decomposition(series: pd.Series, period: int = 12) -> pd.DataFrame:
+    clean = series.dropna().astype(float)
+    res = STL(clean, period=period, robust=True).fit()
+    return pd.DataFrame({
+        "Observed": clean,
+        "Trend": res.trend,
+        "Seasonal": res.seasonal,
+        "Residual": res.resid,
+    })
+
+
 def fit_sarimax_with_scenario(
     y: pd.Series,
     exog: pd.DataFrame,
@@ -49,7 +61,6 @@ def fit_sarimax_with_scenario(
     y_train, y_test = y.iloc[:-test_months], y.iloc[-test_months:]
     x_train, x_test = exog.iloc[:-test_months], exog.iloc[-test_months:]
 
-    # Scale backtest exogenous drivers using train stats only (no leakage)
     bt_mean = x_train.mean()
     bt_std = x_train.std().replace(0, 1.0)
     x_train_s = (x_train - bt_mean) / bt_std
@@ -62,7 +73,6 @@ def fit_sarimax_with_scenario(
     bt_pred = bt_model.forecast(steps=test_months, exog=x_test_s)
     metrics = evaluate_forecast(y_test, bt_pred)
 
-    # Refit on full history with standardized exogenous features
     full_mean = exog.mean()
     full_std = exog.std().replace(0, 1.0)
     exog_s = (exog - full_mean) / full_std
@@ -77,23 +87,44 @@ def fit_sarimax_with_scenario(
         periods=forecast_horizon,
         freq="MS",
     )
-    future_exog = pd.DataFrame(
+    base_future_exog = pd.DataFrame(
         [exog.iloc[-1].values] * forecast_horizon,
         index=future_idx,
         columns=exog.columns,
     )
+    shocked_future_exog = base_future_exog.copy()
     if shock_pct:
         for col, pct in shock_pct.items():
-            if col in future_exog.columns:
-                future_exog[col] = future_exog[col] * (1.0 + pct / 100.0)
+            if col in shocked_future_exog.columns:
+                shocked_future_exog[col] = shocked_future_exog[col] * (1.0 + pct / 100.0)
 
-    future_exog_s = (future_exog - full_mean) / full_std
-    fc = full_model.get_forecast(steps=forecast_horizon, exog=future_exog_s)
+    base_fc = full_model.get_forecast(
+        steps=forecast_horizon, exog=(base_future_exog - full_mean) / full_std
+    )
+    shock_fc = full_model.get_forecast(
+        steps=forecast_horizon, exog=(shocked_future_exog - full_mean) / full_std
+    )
+
+    base_end = float(base_fc.predicted_mean.iloc[-1])
+    shock_end = float(shock_fc.predicted_mean.iloc[-1])
+    delta_pct = round(((shock_end - base_end) / base_end) * 100, 2) if base_end != 0 else 0.0
+
+    coef_df = pd.DataFrame({
+        "Parameter": full_model.params.index,
+        "Coef": full_model.params.values.round(4),
+        "Std Err": full_model.bse.values.round(4),
+        "p-value": full_model.pvalues.values.round(4),
+        "Significant": ["Yes" if p < 0.05 else "No" for p in full_model.pvalues.values],
+    })
+
     return {
         "metrics": metrics,
         "aic": round(float(full_model.aic), 2),
         "backtest_pred": bt_pred,
-        "forecast_mean": fc.predicted_mean,
-        "forecast_ci": fc.conf_int(),
+        "baseline_mean": base_fc.predicted_mean,
+        "forecast_mean": shock_fc.predicted_mean,
+        "forecast_ci": shock_fc.conf_int(),
+        "scenario_delta_pct": delta_pct,
         "residuals": full_model.resid.iloc[12:],
+        "coef_df": coef_df,
     }
